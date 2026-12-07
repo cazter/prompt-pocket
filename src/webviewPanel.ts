@@ -1,9 +1,12 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { confirmDelete } from './confirmDelete';
+import { findGroupById, findPromptById } from './groupUtils';
 import { Icons } from './icons';
+import { generateId } from './ids';
 import { RunAction, runPromptContent, showRunResultNotification } from './runActions';
 import { StorageService } from './storage';
-import { GroupColor, PromptData, PromptGroup, PromptItem } from './types';
+import { GROUP_COLORS, GroupColor, PromptData, PromptGroup, PromptItem } from './types';
 
 const UI_STATE_KEY = 'prompt-pocket-ui-state';
 
@@ -35,11 +38,12 @@ type WebviewMessage =
 	| { type: 'run'; promptId: string }
 	| { type: 'createPrompt'; groupId: string; title: string; content: string }
 	| { type: 'updatePrompt'; groupId: string; promptId: string; title?: string; content?: string }
-	| { type: 'deletePrompt'; groupId: string; promptId: string }
-	| { type: 'togglePinned'; promptId: string }
+	| { type: 'requestDeletePrompt'; groupId: string; promptId: string }
+	| { type: 'duplicatePrompt'; promptId: string }
+	| { type: 'setPinned'; promptId: string; pinned: boolean }
 	| { type: 'createGroup'; name: string; color?: GroupColor; parentId?: string }
 	| { type: 'updateGroup'; groupId: string; name?: string; color?: GroupColor }
-	| { type: 'deleteGroup'; groupId: string }
+	| { type: 'requestDeleteGroup'; groupId: string }
 	| { type: 'duplicateGroup'; groupId: string }
 	| { type: 'selectGroup'; groupId: string | null }
 	| { type: 'updateUIState'; state: Partial<UIState> }
@@ -57,11 +61,7 @@ type ExtensionMessage =
 	| { type: 'state'; data: PromptData; uiState: UIState; config: Config }
 	| { type: 'copied'; promptId: string; title: string; showNotification: boolean }
 	| { type: 'error'; message: string }
-	| { type: 'promptCreated'; prompt: PromptItem; groupId: string }
-	| { type: 'promptUpdated'; prompt: PromptItem; groupId: string }
 	| { type: 'promptDeleted'; promptId: string; groupId: string }
-	| { type: 'groupCreated'; group: PromptGroup }
-	| { type: 'groupUpdated'; group: PromptGroup }
 	| { type: 'groupDeleted'; groupId: string }
 	| { type: 'fileSearchResults'; query: string; results: string[] }
 	| { type: 'resolvedPaths'; paths: string[] };
@@ -279,7 +279,7 @@ export class PromptPocketPanel {
 
 			case 'copy': {
 				const data = await this.storage.load();
-				const prompt = this.findPrompt(data.groups, message.promptId);
+				const prompt = findPromptById(data.groups, message.promptId);
 				if (prompt) {
 					await vscode.env.clipboard.writeText(this.normalizeClipboardContent(prompt.content));
 					const config = this.getConfig();
@@ -290,7 +290,7 @@ export class PromptPocketPanel {
 
 			case 'run': {
 				const data = await this.storage.load();
-				const prompt = this.findPrompt(data.groups, message.promptId);
+				const prompt = findPromptById(data.groups, message.promptId);
 				if (prompt) {
 					const workspaceConfig = vscode.workspace.getConfiguration('promptPocket');
 					const showCopyNotification = workspaceConfig.get<boolean>('showCopyNotification', true);
@@ -304,15 +304,11 @@ export class PromptPocketPanel {
 			}
 
 			case 'createPrompt': {
-				const id = generateId();
-				const prompt: PromptItem = {
-					id,
+				await this.storage.addPromptToGroup(message.groupId, {
+					id: generateId(),
 					title: message.title,
 					content: message.content
-				};
-				await this.storage.addPromptToGroup(message.groupId, prompt);
-				this.postMessage({ type: 'promptCreated', prompt, groupId: message.groupId });
-				this.refreshState();
+				});
 				break;
 			}
 
@@ -325,25 +321,27 @@ export class PromptPocketPanel {
 					updates.content = message.content;
 				}
 				await this.storage.updatePrompt(message.groupId, message.promptId, updates);
-				const data = await this.storage.load();
-				const updatedPrompt = this.findPrompt(data.groups, message.promptId);
-				if (updatedPrompt) {
-					this.postMessage({ type: 'promptUpdated', prompt: updatedPrompt, groupId: message.groupId });
-				}
-				this.refreshState();
 				break;
 			}
 
-			case 'deletePrompt': {
+			case 'requestDeletePrompt': {
+				const data = await this.storage.load();
+				const prompt = findPromptById(data.groups, message.promptId);
+				if (!prompt || !(await confirmDelete('prompt', prompt.title))) {
+					break;
+				}
 				await this.storage.deletePrompt(message.groupId, message.promptId);
 				this.postMessage({ type: 'promptDeleted', promptId: message.promptId, groupId: message.groupId });
-				this.refreshState();
 				break;
 			}
 
-			case 'togglePinned': {
-				await this.storage.togglePinned(message.promptId);
-				this.refreshState();
+			case 'duplicatePrompt': {
+				await this.storage.duplicatePrompt(message.promptId);
+				break;
+			}
+
+			case 'setPinned': {
+				await this.storage.setPinned(message.promptId, message.pinned);
 				break;
 			}
 
@@ -360,8 +358,6 @@ export class PromptPocketPanel {
 				} else {
 					await this.storage.addGroup(group);
 				}
-				this.postMessage({ type: 'groupCreated', group });
-				this.refreshState();
 				break;
 			}
 
@@ -374,46 +370,22 @@ export class PromptPocketPanel {
 					updates.color = message.color;
 				}
 				await this.storage.updateGroup(message.groupId, updates);
-				const data = await this.storage.load();
-				const updatedGroup = this.findGroup(data.groups, message.groupId);
-				if (updatedGroup) {
-					this.postMessage({ type: 'groupUpdated', group: updatedGroup });
-				}
-				this.refreshState();
 				break;
 			}
 
-			case 'deleteGroup': {
+			case 'requestDeleteGroup': {
+				const data = await this.storage.load();
+				const group = findGroupById(data.groups, message.groupId);
+				if (!group || !(await confirmDelete('group', group.name))) {
+					break;
+				}
 				await this.storage.deleteGroup(message.groupId);
 				this.postMessage({ type: 'groupDeleted', groupId: message.groupId });
-				this.refreshState();
 				break;
 			}
 
 			case 'duplicateGroup': {
-				const data = await this.storage.load();
-				const group = this.findGroup(data.groups, message.groupId);
-				if (!group) {
-					break;
-				}
-
-				const cloneGroup = (g: PromptGroup): PromptGroup => ({
-					...g,
-					id: generateId(),
-					name: `${g.name} (Copy)`,
-					children: g.children.map(cloneGroup),
-					prompts: g.prompts.map(p => ({ ...p, id: generateId() }))
-				});
-
-				const newGroup = cloneGroup(group);
-				const parentGroup = this.findParentGroup(data.groups, message.groupId);
-				if (parentGroup) {
-					await this.storage.addSubgroup(parentGroup.id, newGroup);
-				} else {
-					await this.storage.addGroup(newGroup);
-				}
-				this.postMessage({ type: 'groupCreated', group: newGroup });
-				this.refreshState();
+				await this.storage.duplicateGroup(message.groupId);
 				break;
 			}
 
@@ -429,25 +401,21 @@ export class PromptPocketPanel {
 
 			case 'reorderPrompt': {
 				await this.storage.reorderPrompt(message.groupId, message.promptId, message.newIndex);
-				this.refreshState();
 				break;
 			}
 
 			case 'movePrompt': {
 				await this.storage.movePromptToGroup(message.promptId, message.fromGroupId, message.toGroupId, message.newIndex);
-				this.refreshState();
 				break;
 			}
 
 			case 'reorderGroup': {
 				await this.storage.reorderGroup(message.groupId, message.newIndex);
-				this.refreshState();
 				break;
 			}
 
 			case 'moveGroup': {
 				await this.storage.moveGroup(message.groupId, message.targetGroupId, message.newIndex);
-				this.refreshState();
 				break;
 			}
 
@@ -516,7 +484,6 @@ export class PromptPocketPanel {
 
 			case 'import': {
 				vscode.commands.executeCommand('prompt-pocket.import');
-				global.setTimeout(() => this.refreshState(), 500);
 				break;
 			}
 
@@ -557,46 +524,6 @@ export class PromptPocketPanel {
 
 	private postMessage(message: ExtensionMessage) {
 		this.panel.webview.postMessage(message);
-	}
-
-	private findPrompt(groups: PromptGroup[], promptId: string): PromptItem | undefined {
-		for (const group of groups) {
-			const prompt = group.prompts.find(p => p.id === promptId);
-			if (prompt) {
-				return prompt;
-			}
-			const found = this.findPrompt(group.children, promptId);
-			if (found) {
-				return found;
-			}
-		}
-		return undefined;
-	}
-
-	private findGroup(groups: PromptGroup[], groupId: string): PromptGroup | undefined {
-		for (const group of groups) {
-			if (group.id === groupId) {
-				return group;
-			}
-			const found = this.findGroup(group.children, groupId);
-			if (found) {
-				return found;
-			}
-		}
-		return undefined;
-	}
-
-	private findParentGroup(groups: PromptGroup[], groupId: string): PromptGroup | undefined {
-		for (const group of groups) {
-			if (group.children.some(child => child.id === groupId)) {
-				return group;
-			}
-			const found = this.findParentGroup(group.children, groupId);
-			if (found) {
-				return found;
-			}
-		}
-		return undefined;
 	}
 
 	private getWebviewContent(): string {
@@ -1097,13 +1024,16 @@ export class PromptPocketPanel {
 			opacity: 1;
 		}
 		.prompt-item.is-pinned .prompt-item-actions .edit-btn,
+		.prompt-item.is-pinned .prompt-item-actions .duplicate-btn,
 		.prompt-item.is-pinned .prompt-item-actions .delete-btn {
 			opacity: 0;
 			transition: opacity var(--transition);
 		}
 		.prompt-item.is-pinned:hover .prompt-item-actions .edit-btn,
+		.prompt-item.is-pinned:hover .prompt-item-actions .duplicate-btn,
 		.prompt-item.is-pinned:hover .prompt-item-actions .delete-btn,
 		.prompt-item.is-pinned.selected .prompt-item-actions .edit-btn,
+		.prompt-item.is-pinned.selected .prompt-item-actions .duplicate-btn,
 		.prompt-item.is-pinned.selected .prompt-item-actions .delete-btn {
 			opacity: 1;
 		}
@@ -1987,13 +1917,7 @@ export class PromptPocketPanel {
 					<label class="form-label">Color</label>
 					<div class="color-picker" id="colorPicker">
 						<div class="color-option no-color selected" data-color="" title="No color"></div>
-						<div class="color-option" data-color="red" style="background: var(--color-red);" title="Red"></div>
-						<div class="color-option" data-color="orange" style="background: var(--color-orange);" title="Orange"></div>
-						<div class="color-option" data-color="yellow" style="background: var(--color-yellow);" title="Yellow"></div>
-						<div class="color-option" data-color="green" style="background: var(--color-green);" title="Green"></div>
-						<div class="color-option" data-color="blue" style="background: var(--color-blue);" title="Blue"></div>
-						<div class="color-option" data-color="purple" style="background: var(--color-purple);" title="Purple"></div>
-						<div class="color-option" data-color="pink" style="background: var(--color-pink);" title="Pink"></div>
+						${GROUP_COLORS.map(c => `<div class="color-option" data-color="${c}" style="background: var(--color-${c});" title="${c[0].toUpperCase()}${c.slice(1)}"></div>`).join('\n\t\t\t\t\t\t')}
 					</div>
 				</div>
 			</div>
@@ -2028,6 +1952,14 @@ export class PromptPocketPanel {
 		<div class="context-menu-item" data-action="copy">
 			<span class="icon">${Icons.copy}</span>
 			Copy
+		</div>
+		<div class="context-menu-item" data-action="run">
+			<span class="icon">${Icons.play}</span>
+			Run
+		</div>
+		<div class="context-menu-item" data-action="pin">
+			<span class="icon">${Icons.pin}</span>
+			<span id="contextMenuPinLabel">Pin</span>
 		</div>
 		<div class="context-menu-item" data-action="edit">
 			<span class="icon">${Icons.edit}</span>
@@ -2071,21 +2003,14 @@ export class PromptPocketPanel {
 			editingPrompt: null,
 			editingPromptGroupId: null,
 			editingGroup: null,
+			newGroupParentId: null,
 			draggedPrompt: null,
 			draggedPromptGroupId: null,
 			draggedGroup: null
 		};
 
 		// Color map
-		const colorMap = {
-			red: 'var(--color-red)',
-			orange: 'var(--color-orange)',
-			yellow: 'var(--color-yellow)',
-			green: 'var(--color-green)',
-			blue: 'var(--color-blue)',
-			purple: 'var(--color-purple)',
-			pink: 'var(--color-pink)'
-		};
+		const colorMap = ${JSON.stringify(Object.fromEntries(GROUP_COLORS.map(c => [c, `var(--color-${c})`])))};
 
 		// Icons reused by client-side rendering (injected at build time).
 		const COPY_ICON = \`${Icons.copy}\`;
@@ -2338,37 +2263,16 @@ export class PromptPocketPanel {
 			return search(state.data.groups);
 		}
 
-		// Shared delete-with-confirmation path for a group and all of its
-		// subgroups/prompts. Used by both the inline trash button on the
-		// group row and the "Delete Group" button inside the group modal so
-		// the confirmation behavior (gated on promptPocket.confirmDelete)
-		// and selection cleanup stay in sync between entry points.
-		function confirmAndDeleteGroup(group) {
-			if (!group) return false;
-			if (state.config.confirmDelete && !confirm(\`Delete group "\${group.name}" and all its contents?\`)) {
-				return false;
-			}
-
-			const selectedGroupId = state.uiState.selectedGroupId;
-			if (selectedGroupId === group.id || isDescendantOf(selectedGroupId, group.id)) {
-				state.uiState.selectedGroupId = null;
-				state.selectedPromptIndex = -1;
-				vscode.postMessage({ type: 'selectGroup', groupId: null });
-			}
-
-			vscode.postMessage({ type: 'deleteGroup', groupId: group.id });
-			return true;
+		// Deletes are confirmed by the extension host (native modal): webviews are
+		// sandboxed without allow-modals, so confirm() silently returns false.
+		// The host replies with promptDeleted / groupDeleted, which closes any
+		// open modal; a refreshed state resets the selection if its group is gone.
+		function requestDeleteGroup(groupId) {
+			vscode.postMessage({ type: 'requestDeleteGroup', groupId });
 		}
 
-		// Shared delete-with-confirmation path for a single prompt, used by
-		// the inline trash button on a prompt row, the right-click context
-		// menu, and the "Delete" button inside the prompt modal.
-		function confirmAndDeletePrompt(groupId, promptId, title) {
-			if (state.config.confirmDelete && !confirm(\`Delete prompt "\${title}"?\`)) {
-				return false;
-			}
-			vscode.postMessage({ type: 'deletePrompt', groupId, promptId });
-			return true;
+		function requestDeletePrompt(groupId, promptId) {
+			vscode.postMessage({ type: 'requestDeletePrompt', groupId, promptId });
 		}
 
 		function findPromptGroup(promptId) {
@@ -2585,6 +2489,9 @@ export class PromptPocketPanel {
 							</button>
 							<button class="btn btn-ghost btn-icon-sm edit-btn" title="Edit">
 								<span class="icon">${Icons.edit}</span>
+							</button>
+							<button class="btn btn-ghost btn-icon-sm duplicate-btn" title="Duplicate">
+								<span class="icon">${Icons.copy}</span>
 							</button>
 							<button class="btn btn-ghost btn-icon-sm delete-btn" title="Delete">
 								<span class="icon">${Icons.delete}</span>
@@ -3001,9 +2908,11 @@ export class PromptPocketPanel {
 		// Group Modal
 		let groupModalInitialState = { name: '', color: '' };
 
-		function openGroupModal(group = null) {
+		function openGroupModal(group = null, parentId = null) {
 			state.editingGroup = group;
-			elements.groupModalTitle.textContent = group ? 'Edit Group' : 'New Group';
+			state.newGroupParentId = group ? null : parentId;
+			const parent = state.newGroupParentId ? findGroup(state.newGroupParentId) : null;
+			elements.groupModalTitle.textContent = group ? 'Edit Group' : parent ? \`New Subgroup in \${parent.name}\` : 'New Group';
 			elements.groupName.value = group ? group.name : '';
 			elements.groupModalDelete.style.display = group ? '' : 'none';
 
@@ -3053,7 +2962,7 @@ export class PromptPocketPanel {
 					color
 				});
 			} else {
-				vscode.postMessage({ type: 'createGroup', name, color });
+				vscode.postMessage({ type: 'createGroup', name, color, parentId: state.newGroupParentId || undefined });
 			}
 			return true;
 		}
@@ -3070,6 +2979,7 @@ export class PromptPocketPanel {
 			}
 			elements.groupModal.classList.remove('visible');
 			state.editingGroup = null;
+			state.newGroupParentId = null;
 			return true;
 		}
 
@@ -3079,6 +2989,8 @@ export class PromptPocketPanel {
 		function showContextMenu(e, promptId, groupId) {
 			e.preventDefault();
 			contextMenuPrompt = { promptId, groupId };
+			const entry = getVisiblePrompts().find(p => p.prompt.id === promptId);
+			document.getElementById('contextMenuPinLabel').textContent = entry && entry.prompt.pinned ? 'Unpin' : 'Pin';
 
 			const menu = elements.contextMenu;
 			menu.style.left = e.clientX + 'px';
@@ -3539,9 +3451,8 @@ export class PromptPocketPanel {
 		});
 
 		elements.promptModalDelete.addEventListener('click', () => {
-			if (state.editingPrompt && state.editingPromptGroupId &&
-				confirmAndDeletePrompt(state.editingPromptGroupId, state.editingPrompt.id, state.editingPrompt.title)) {
-				closePromptModal(true);
+			if (state.editingPrompt && state.editingPromptGroupId) {
+				requestDeletePrompt(state.editingPromptGroupId, state.editingPrompt.id);
 			}
 		});
 
@@ -3564,8 +3475,8 @@ export class PromptPocketPanel {
 		});
 
 		elements.groupModalDelete.addEventListener('click', () => {
-			if (state.editingGroup && confirmAndDeleteGroup(state.editingGroup)) {
-				closeGroupModal(true);
+			if (state.editingGroup) {
+				requestDeleteGroup(state.editingGroup.id);
 			}
 		});
 
@@ -3623,13 +3534,7 @@ export class PromptPocketPanel {
 			if (createSubgroupBtn && groupItem) {
 				e.stopPropagation();
 				const groupId = groupItem.dataset.groupId;
-				if (groupId) {
-					vscode.postMessage({
-						type: 'createGroup',
-						name: 'New Subgroup',
-						parentId: groupId
-					});
-				}
+				if (groupId) openGroupModal(null, groupId);
 				return;
 			}
 
@@ -3661,8 +3566,7 @@ export class PromptPocketPanel {
 			if (deleteGroupBtn && groupItem) {
 				e.stopPropagation();
 				const groupId = groupItem.dataset.groupId;
-				const group = groupId ? findGroup(groupId) : null;
-				if (group) confirmAndDeleteGroup(group);
+				if (groupId) requestDeleteGroup(groupId);
 				return;
 			}
 
@@ -3889,6 +3793,7 @@ export class PromptPocketPanel {
 			const runBtn = e.target.closest('.run-btn');
 			const editBtn = e.target.closest('.edit-btn');
 			const deleteBtn = e.target.closest('.delete-btn');
+			const duplicateBtn = e.target.closest('.duplicate-btn');
 			const pinBtn = e.target.closest('.pin-btn');
 			const promptItem = e.target.closest('.prompt-item');
 
@@ -3911,7 +3816,7 @@ export class PromptPocketPanel {
 
 			if (pinBtn) {
 				e.stopPropagation();
-				vscode.postMessage({ type: 'togglePinned', promptId });
+				vscode.postMessage({ type: 'setPinned', promptId, pinned: !promptItem.classList.contains('is-pinned') });
 				return;
 			}
 
@@ -3923,11 +3828,15 @@ export class PromptPocketPanel {
 				return;
 			}
 
+			if (duplicateBtn) {
+				e.stopPropagation();
+				vscode.postMessage({ type: 'duplicatePrompt', promptId });
+				return;
+			}
+
 			if (deleteBtn) {
 				e.stopPropagation();
-				const prompts = getVisiblePrompts();
-				const item = prompts.find(p => p.prompt.id === promptId);
-				confirmAndDeletePrompt(groupId, promptId, item ? item.prompt.title : 'this prompt');
+				requestDeletePrompt(groupId, promptId);
 				return;
 			}
 
@@ -4052,31 +3961,28 @@ export class PromptPocketPanel {
 				case 'copy':
 					vscode.postMessage({ type: 'copy', promptId });
 					break;
+				case 'run':
+					vscode.postMessage({ type: 'run', promptId });
+					break;
+				case 'pin':
+					vscode.postMessage({
+						type: 'setPinned',
+						promptId,
+						pinned: !getVisiblePrompts().find(p => p.prompt.id === promptId)?.prompt.pinned
+					});
+					break;
 				case 'edit': {
 					const prompts = getVisiblePrompts();
 					const item = prompts.find(p => p.prompt.id === promptId);
 					if (item) openPromptModal(item.prompt, groupId);
 					break;
 				}
-				case 'duplicate': {
-					const prompts = getVisiblePrompts();
-					const item = prompts.find(p => p.prompt.id === promptId);
-					if (item) {
-						vscode.postMessage({
-							type: 'createPrompt',
-							groupId,
-							title: item.prompt.title + ' (Copy)',
-							content: item.prompt.content
-						});
-					}
+				case 'duplicate':
+					vscode.postMessage({ type: 'duplicatePrompt', promptId });
 					break;
-				}
-				case 'delete': {
-					const prompts = getVisiblePrompts();
-					const item = prompts.find(p => p.prompt.id === promptId);
-					confirmAndDeletePrompt(groupId, promptId, item ? item.prompt.title : 'this prompt');
+				case 'delete':
+					requestDeletePrompt(groupId, promptId);
 					break;
-				}
 			}
 			hideContextMenu();
 		});
@@ -4244,6 +4150,18 @@ export class PromptPocketPanel {
 					}
 					break;
 
+				case 'promptDeleted':
+					if (state.editingPrompt && state.editingPrompt.id === message.promptId) {
+						closePromptModal(true);
+					}
+					break;
+
+				case 'groupDeleted':
+					if (state.editingGroup && (state.editingGroup.id === message.groupId || !findGroup(state.editingGroup.id))) {
+						closeGroupModal(true);
+					}
+					break;
+
 				case 'error':
 					showToast(\`Error: \${message.message}\`, 4000);
 					break;
@@ -4287,8 +4205,4 @@ export class PromptPocketPanel {
 </body>
 </html>`;
 	}
-}
-
-function generateId(): string {
-	return `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 }

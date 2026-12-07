@@ -2,15 +2,17 @@ import * as vscode from 'vscode';
 import * as os from 'os';
 import { PromptTreeDataProvider } from './treeDataProvider';
 import { StorageService } from './storage';
-import { PromptGroup, PromptItem, validatePromptData } from './types';
+import { GROUP_COLORS, GroupColor, PromptGroup, PromptItem, validatePromptData } from './types';
 import { PromptPocketPanel } from './webviewPanel';
 import { RunAction, copyPromptContentWithFeedback, runPromptContent, showRunResultNotification } from './runActions';
+import { confirmDelete } from './confirmDelete';
+import { findGroupOfPrompt } from './groupUtils';
+import { generateId } from './ids';
 
 export function activate(context: vscode.ExtensionContext) {
 	const storage = new StorageService(context);
 	const treeDataProvider = new PromptTreeDataProvider(storage, context.extensionPath);
 
-	// Configuration helpers
 	function getConfig() {
 		return vscode.workspace.getConfiguration('promptPocket');
 	}
@@ -19,75 +21,66 @@ export function activate(context: vscode.ExtensionContext) {
 		return getConfig().get<boolean>('showCopyNotification', true);
 	}
 
-	function shouldConfirmDelete(): boolean {
-		return getConfig().get<boolean>('confirmDelete', true);
-	}
-
 	function getRunAction(): RunAction {
 		return getConfig().get<RunAction>('runAction', 'copilotChat');
 	}
 
 	const treeView = vscode.window.createTreeView('prompt-pocket-view', {
 		treeDataProvider,
-		showCollapseAll: true
+		showCollapseAll: true,
+		dragAndDropController: treeDataProvider
 	});
 
-	// Open panel command - opens Prompt Pocket in editor tab
+	// Every save, from the tree, the panel, or an import, refreshes both views.
+	const changeSubscription = storage.onDidChange(() => {
+		treeDataProvider.refresh();
+		PromptPocketPanel.currentPanel?.refresh();
+	});
+
+	const findParentGroup = async (promptId: string) => findGroupOfPrompt((await storage.load()).groups, promptId);
+
+	// Commands that act on a tree row get that row as an argument. They are
+	// hidden from the Command Palette, but guard anyway for keybindings.
+	function registerItemCommand<T>(command: string, handler: (item: T) => Promise<void> | void): vscode.Disposable {
+		return vscode.commands.registerCommand(command, (item?: T) => {
+			if (!item) {
+				vscode.window.showInformationMessage('Select an item in the Prompt Pocket view first.');
+				return;
+			}
+			return handler(item);
+		});
+	}
+
+	async function pickGroup(placeHolder: string): Promise<PromptGroup | undefined> {
+		const groups: Array<{ label: string; group: PromptGroup }> = [];
+		const collect = (list: PromptGroup[], path: string[]) => {
+			for (const group of list) {
+				const names = [...path, group.name];
+				groups.push({ label: names.join(' > '), group });
+				collect(group.children, names);
+			}
+		};
+		collect((await storage.load()).groups, []);
+		if (groups.length === 0) {
+			vscode.window.showInformationMessage('Create a group first.');
+			return undefined;
+		}
+		return (await vscode.window.showQuickPick(groups, { placeHolder }))?.group;
+	}
+
 	const openPanelCommand = vscode.commands.registerCommand('prompt-pocket.openPanel', () => {
 		PromptPocketPanel.createOrShow(storage, context);
 	});
 
-	// Helper to find parent group for a prompt
-	async function findParentGroup(promptId: string): Promise<PromptGroup | undefined> {
-		const data = await storage.load();
-		
-		function searchGroups(groups: PromptGroup[]): PromptGroup | undefined {
-			for (const group of groups) {
-				if (group.prompts.some(p => p.id === promptId)) {
-					return group;
-				}
-				const found = searchGroups(group.children);
-				if (found) {
-					return found;
-				}
-			}
-			return undefined;
-		}
-		
-		return searchGroups(data.groups);
-	}
-
-	// Helper to find the parent group of a (sub)group, if any
-	async function findParentGroupOfGroup(groupId: string): Promise<PromptGroup | undefined> {
-		const data = await storage.load();
-
-		function searchGroups(groups: PromptGroup[]): PromptGroup | undefined {
-			for (const group of groups) {
-				if (group.children.some(child => child.id === groupId)) {
-					return group;
-				}
-				const found = searchGroups(group.children);
-				if (found) {
-					return found;
-				}
-			}
-			return undefined;
-		}
-
-		return searchGroups(data.groups);
-	}
-
-	// Copy prompt to clipboard (inline icon + context-menu Copy Prompt action).
-	const copyPromptCommand = vscode.commands.registerCommand('prompt-pocket.copyPrompt', async (item: PromptItem) => {
+	const copyPromptCommand = registerItemCommand<PromptItem>('prompt-pocket.copyPrompt', async (item) => {
 		await copyPromptContentWithFeedback(item.content, item.title, {
 			showCopyNotification: shouldShowCopyNotification()
 		});
 	});
 
-	// Run prompt (inline play icon + context-menu Run Prompt action). Dispatches
-	// based on the promptPocket.runAction setting; falls back to clipboard if
-	// the configured action isn't reachable in the current editor.
-	const runPromptCommand = vscode.commands.registerCommand('prompt-pocket.runPrompt', async (item: PromptItem) => {
+	// Dispatches on promptPocket.runAction; falls back to clipboard if the
+	// configured action isn't reachable in the current editor.
+	const runPromptCommand = registerItemCommand<PromptItem>('prompt-pocket.runPrompt', async (item) => {
 		const result = await runPromptContent(item.content, item.title, {
 			runAction: getRunAction(),
 			showCopyNotification: shouldShowCopyNotification()
@@ -95,7 +88,6 @@ export function activate(context: vscode.ExtensionContext) {
 		showRunResultNotification(result, shouldShowCopyNotification());
 	});
 
-	// Create new group
 	const createGroupCommand = vscode.commands.registerCommand('prompt-pocket.createGroup', async () => {
 		const name = await vscode.window.showInputBox({
 			prompt: 'Enter group name',
@@ -103,38 +95,29 @@ export function activate(context: vscode.ExtensionContext) {
 		});
 
 		if (name) {
-			const group: PromptGroup = {
-				id: generateId(),
-				name,
-				children: [],
-				prompts: []
-			};
-			await storage.addGroup(group);
-			refreshAll();
+			await storage.addGroup({ id: generateId(), name, children: [], prompts: [] });
 		}
 	});
 
-	// Create new subgroup
-	const createSubgroupCommand = vscode.commands.registerCommand('prompt-pocket.createSubgroup', async (parentGroup: PromptGroup) => {
+	const createSubgroupCommand = registerItemCommand<PromptGroup>('prompt-pocket.createSubgroup', async (parentGroup) => {
 		const name = await vscode.window.showInputBox({
 			prompt: 'Enter subgroup name',
 			placeHolder: 'My Subgroup'
 		});
 
 		if (name) {
-			const subgroup: PromptGroup = {
-				id: generateId(),
-				name,
-				children: [],
-				prompts: []
-			};
-			await storage.addSubgroup(parentGroup.id, subgroup);
-			refreshAll();
+			await storage.addSubgroup(parentGroup.id, { id: generateId(), name, children: [], prompts: [] });
 		}
 	});
 
-	// Create new prompt
-	const createPromptCommand = vscode.commands.registerCommand('prompt-pocket.createPrompt', async (group: PromptGroup) => {
+	// Invoked from a group row (group passed in) or the view toolbar (no
+	// argument, so ask which group the prompt belongs in).
+	const createPromptCommand = vscode.commands.registerCommand('prompt-pocket.createPrompt', async (group?: PromptGroup) => {
+		const targetGroup = group ?? await pickGroup('Select a group for the new prompt');
+		if (!targetGroup) {
+			return;
+		}
+
 		const title = await vscode.window.showInputBox({
 			prompt: 'Enter prompt title',
 			placeHolder: 'My Prompt'
@@ -153,8 +136,7 @@ export function activate(context: vscode.ExtensionContext) {
 			title,
 			content: ''
 		};
-		await storage.addPromptToGroup(group.id, prompt);
-		refreshAll();
+		await storage.addPromptToGroup(targetGroup.id, prompt);
 
 		let lastSavedContent = '';
 		await editPromptContent({
@@ -167,14 +149,12 @@ export function activate(context: vscode.ExtensionContext) {
 					return;
 				}
 				lastSavedContent = newContent;
-				await storage.updatePrompt(group.id, prompt.id, { content: newContent });
-				refreshAll();
+				await storage.updatePrompt(targetGroup.id, prompt.id, { content: newContent });
 			}
 		});
 	});
 
-	// Rename group
-	const renameGroupCommand = vscode.commands.registerCommand('prompt-pocket.renameGroup', async (group: PromptGroup) => {
+	const renameGroupCommand = registerItemCommand<PromptGroup>('prompt-pocket.renameGroup', async (group) => {
 		const newName = await vscode.window.showInputBox({
 			prompt: 'Enter new group name',
 			value: group.name
@@ -182,12 +162,30 @@ export function activate(context: vscode.ExtensionContext) {
 
 		if (newName) {
 			await storage.updateGroup(group.id, { name: newName });
-			refreshAll();
 		}
 	});
 
-	// Rename prompt
-	const renamePromptCommand = vscode.commands.registerCommand('prompt-pocket.renamePrompt', async (prompt: PromptItem) => {
+	// Name and color in one flow, mirroring the panel's group modal.
+	const editGroupCommand = registerItemCommand<PromptGroup>('prompt-pocket.editGroup', async (group) => {
+		const name = await vscode.window.showInputBox({
+			prompt: 'Enter group name',
+			value: group.name
+		});
+		if (!name) {
+			return;
+		}
+
+		const colorChoice = await vscode.window.showQuickPick(
+			[{ label: 'No color', color: null as GroupColor }, ...GROUP_COLORS.map(color => ({ label: color as string, color }))],
+			{ placeHolder: `Color for "${name}"` }
+		);
+		if (!colorChoice) {
+			return;
+		}
+		await storage.updateGroup(group.id, { name, color: colorChoice.color ?? undefined });
+	});
+
+	const renamePromptCommand = registerItemCommand<PromptItem>('prompt-pocket.renamePrompt', async (prompt) => {
 		const parentGroup = await findParentGroup(prompt.id);
 		if (!parentGroup) {
 			vscode.window.showErrorMessage('Could not find parent group for prompt');
@@ -201,12 +199,10 @@ export function activate(context: vscode.ExtensionContext) {
 
 		if (newTitle) {
 			await storage.updatePrompt(parentGroup.id, prompt.id, { title: newTitle });
-			refreshAll();
 		}
 	});
 
-	// Edit prompt content
-	const editPromptCommand = vscode.commands.registerCommand('prompt-pocket.editPrompt', async (prompt: PromptItem) => {
+	const editPromptCommand = registerItemCommand<PromptItem>('prompt-pocket.editPrompt', async (prompt) => {
 		const parentGroup = await findParentGroup(prompt.id);
 		if (!parentGroup) {
 			vscode.window.showErrorMessage('Could not find parent group for prompt');
@@ -227,60 +223,44 @@ export function activate(context: vscode.ExtensionContext) {
 				}
 				lastSavedContent = newContent;
 				await storage.updatePrompt(parentGroup.id, prompt.id, { content: newContent });
-				refreshAll();
 			}
 		});
 	});
 
-	// Delete group
-	const deleteGroupCommand = vscode.commands.registerCommand('prompt-pocket.deleteGroup', async (group: PromptGroup) => {
-		if (shouldConfirmDelete()) {
-			const confirmed = await vscode.window.showWarningMessage(
-				`Delete group "${group.name}" and all its contents?`,
-				{ modal: true },
-				'Delete'
-			);
-			if (confirmed !== 'Delete') {
-				return;
-			}
+	const deleteGroupCommand = registerItemCommand<PromptGroup>('prompt-pocket.deleteGroup', async (group) => {
+		if (!(await confirmDelete('group', group.name))) {
+			return;
 		}
 		await storage.deleteGroup(group.id);
-		refreshAll();
 	});
 
-	// Delete prompt
-	const deletePromptCommand = vscode.commands.registerCommand('prompt-pocket.deletePrompt', async (prompt: PromptItem) => {
+	const deletePromptCommand = registerItemCommand<PromptItem>('prompt-pocket.deletePrompt', async (prompt) => {
 		const parentGroup = await findParentGroup(prompt.id);
 		if (!parentGroup) {
 			vscode.window.showErrorMessage('Could not find parent group for prompt');
 			return;
 		}
-
-		if (shouldConfirmDelete()) {
-			const confirmed = await vscode.window.showWarningMessage(
-				`Delete prompt "${prompt.title}"?`,
-				{ modal: true },
-				'Delete'
-			);
-			if (confirmed !== 'Delete') {
-				return;
-			}
+		if (!(await confirmDelete('prompt', prompt.title))) {
+			return;
 		}
 		await storage.deletePrompt(parentGroup.id, prompt.id);
-		refreshAll();
 	});
 
-	// Command palette: Copy prompt
-	const copyPromptFromPaletteCommand = vscode.commands.registerCommand('prompt-pocket.copyPromptFromPalette', async () => {
-		const data = await storage.load();
-		const allPrompts: Array<{ prompt: PromptItem; group: PromptGroup }> = [];
+	const pinPromptCommand = registerItemCommand<PromptItem>('prompt-pocket.pinPrompt', prompt => storage.setPinned(prompt.id, true));
+	const unpinPromptCommand = registerItemCommand<PromptItem>('prompt-pocket.unpinPrompt', prompt => storage.setPinned(prompt.id, false));
 
-		const collectPrompts = (groups: PromptGroup[]) => {
+	// Command palette: pick any prompt and copy it.
+	async function pickAndCopyPrompt(placeHolder: string, searchable: boolean) {
+		const data = await storage.load();
+		const allPrompts: Array<{ prompt: PromptItem; path: string[] }> = [];
+
+		const collectPrompts = (groups: PromptGroup[], path: string[] = []) => {
 			for (const group of groups) {
+				const currentPath = [...path, group.name];
 				for (const prompt of group.prompts) {
-					allPrompts.push({ prompt, group });
+					allPrompts.push({ prompt, path: currentPath });
 				}
-				collectPrompts(group.children);
+				collectPrompts(group.children, currentPath);
 			}
 		};
 
@@ -291,15 +271,17 @@ export function activate(context: vscode.ExtensionContext) {
 			return;
 		}
 
-		const items = allPrompts.map(({ prompt, group }) => ({
+		const items = allPrompts.map(({ prompt, path }) => ({
 			label: prompt.title,
-			description: group.name,
-			prompt,
-			group
+			description: path.join(' > '),
+			detail: searchable ? prompt.content.substring(0, 100) + (prompt.content.length > 100 ? '...' : '') : undefined,
+			prompt
 		}));
 
 		const selected = await vscode.window.showQuickPick(items, {
-			placeHolder: 'Select a prompt to copy'
+			placeHolder,
+			matchOnDescription: true,
+			matchOnDetail: searchable
 		});
 
 		if (selected) {
@@ -307,25 +289,19 @@ export function activate(context: vscode.ExtensionContext) {
 				showCopyNotification: shouldShowCopyNotification()
 			});
 		}
-	});
-
-	// Refresh tree view and panel
-	const refreshCommand = vscode.commands.registerCommand('prompt-pocket.refresh', () => {
-		treeDataProvider.refresh();
-		if (PromptPocketPanel.currentPanel) {
-			PromptPocketPanel.currentPanel.refresh();
-		}
-	});
-
-	// Helper to refresh both views
-	function refreshAll() {
-		treeDataProvider.refresh();
-		if (PromptPocketPanel.currentPanel) {
-			PromptPocketPanel.currentPanel.refresh();
-		}
 	}
 
-	// Export prompts to JSON file
+	const copyPromptFromPaletteCommand = vscode.commands.registerCommand('prompt-pocket.copyPromptFromPalette', () =>
+		pickAndCopyPrompt('Select a prompt to copy', false));
+
+	const searchPromptsCommand = vscode.commands.registerCommand('prompt-pocket.search', () =>
+		pickAndCopyPrompt('Search prompts...', true));
+
+	const refreshCommand = vscode.commands.registerCommand('prompt-pocket.refresh', () => {
+		treeDataProvider.refresh();
+		PromptPocketPanel.currentPanel?.refresh();
+	});
+
 	const exportPromptsCommand = vscode.commands.registerCommand('prompt-pocket.export', async () => {
 		try {
 			const data = await storage.load();
@@ -353,7 +329,6 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 	});
 
-	// Import prompts from JSON file
 	const importPromptsCommand = vscode.commands.registerCommand('prompt-pocket.import', async () => {
 		try {
 			const uris = await vscode.window.showOpenDialog({
@@ -372,13 +347,11 @@ export function activate(context: vscode.ExtensionContext) {
 			const jsonContent = Buffer.from(fileContent).toString('utf8');
 			const importedData = JSON.parse(jsonContent);
 
-			// Validate imported data
 			if (!validatePromptData(importedData)) {
 				vscode.window.showErrorMessage('Invalid prompt data format. Import cancelled.');
 				return;
 			}
 
-			// Ask user how to handle import
 			const choice = await vscode.window.showQuickPick([
 				{ label: 'Merge', description: 'Add imported prompts to existing data', value: 'merge' },
 				{ label: 'Replace', description: 'Replace all existing prompts with imported data', value: 'replace' }
@@ -393,105 +366,30 @@ export function activate(context: vscode.ExtensionContext) {
 			if (choice.value === 'replace') {
 				await storage.save(importedData);
 			} else {
-				// Merge: add imported groups to existing data
 				const currentData = await storage.load();
 				currentData.groups.push(...importedData.groups);
 				await storage.save(currentData);
 			}
 
-			refreshAll();
 			vscode.window.showInformationMessage('Prompts imported successfully!');
 		} catch (error) {
 			vscode.window.showErrorMessage(`Import failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	});
 
-	// Duplicate prompt
-	const duplicatePromptCommand = vscode.commands.registerCommand('prompt-pocket.duplicatePrompt', async (prompt: PromptItem) => {
-		const parentGroup = await findParentGroup(prompt.id);
-		if (!parentGroup) {
-			vscode.window.showErrorMessage('Could not find parent group for prompt');
-			return;
-		}
-
-		const newPrompt: PromptItem = {
-			id: generateId(),
-			title: `${prompt.title} (Copy)`,
-			content: prompt.content
-		};
-
-		await storage.addPromptToGroup(parentGroup.id, newPrompt);
-		refreshAll();
+	const duplicatePromptCommand = registerItemCommand<PromptItem>('prompt-pocket.duplicatePrompt', async (prompt) => {
+		await storage.duplicatePrompt(prompt.id);
 		vscode.window.showInformationMessage(`Duplicated: ${prompt.title}`);
 	});
 
-	// Duplicate group. Keeps the copy alongside the original: a subgroup's
-	// duplicate is added as a sibling subgroup under the same parent rather
-	// than being relocated to the top level.
-	const duplicateGroupCommand = vscode.commands.registerCommand('prompt-pocket.duplicateGroup', async (group: PromptGroup) => {
-		const cloneGroup = (g: PromptGroup): PromptGroup => ({
-			...g,
-			id: generateId(),
-			name: `${g.name} (Copy)`,
-			children: g.children.map(cloneGroup),
-			prompts: g.prompts.map(p => ({ ...p, id: generateId() }))
-		});
-
-		const newGroup = cloneGroup(group);
-		const parentGroup = await findParentGroupOfGroup(group.id);
-		if (parentGroup) {
-			await storage.addSubgroup(parentGroup.id, newGroup);
-		} else {
-			await storage.addGroup(newGroup);
-		}
-		refreshAll();
+	const duplicateGroupCommand = registerItemCommand<PromptGroup>('prompt-pocket.duplicateGroup', async (group) => {
+		await storage.duplicateGroup(group.id);
 		vscode.window.showInformationMessage(`Duplicated: ${group.name}`);
-	});
-
-	// Search prompts
-	const searchPromptsCommand = vscode.commands.registerCommand('prompt-pocket.search', async () => {
-		const data = await storage.load();
-		const allPrompts: Array<{ prompt: PromptItem; group: PromptGroup; path: string[] }> = [];
-
-		const collectPrompts = (groups: PromptGroup[], path: string[] = []) => {
-			for (const group of groups) {
-				const currentPath = [...path, group.name];
-				for (const prompt of group.prompts) {
-					allPrompts.push({ prompt, group, path: currentPath });
-				}
-				collectPrompts(group.children, currentPath);
-			}
-		};
-
-		collectPrompts(data.groups);
-
-		if (allPrompts.length === 0) {
-			vscode.window.showInformationMessage('No prompts available. Create a prompt first.');
-			return;
-		}
-
-		const items = allPrompts.map(({ prompt, path }) => ({
-			label: prompt.title,
-			description: path.join(' > '),
-			detail: prompt.content.substring(0, 100) + (prompt.content.length > 100 ? '...' : ''),
-			prompt
-		}));
-
-		const selected = await vscode.window.showQuickPick(items, {
-			placeHolder: 'Search prompts...',
-			matchOnDescription: true,
-			matchOnDetail: true
-		});
-
-		if (selected) {
-			await copyPromptContentWithFeedback(selected.prompt.content, selected.prompt.title, {
-				showCopyNotification: shouldShowCopyNotification()
-			});
-		}
 	});
 
 	context.subscriptions.push(
 		treeView,
+		changeSubscription,
 		openPanelCommand,
 		copyPromptCommand,
 		runPromptCommand,
@@ -499,10 +397,13 @@ export function activate(context: vscode.ExtensionContext) {
 		createSubgroupCommand,
 		createPromptCommand,
 		renameGroupCommand,
+		editGroupCommand,
 		renamePromptCommand,
 		editPromptCommand,
 		deleteGroupCommand,
 		deletePromptCommand,
+		pinPromptCommand,
+		unpinPromptCommand,
 		copyPromptFromPaletteCommand,
 		refreshCommand,
 		exportPromptsCommand,
@@ -514,10 +415,6 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {}
-
-function generateId(): string {
-	return `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-}
 
 /**
  * Tracks the markdown editor currently open for each prompt so a second

@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
-import { PromptData, PromptGroup } from './types';
+import { cloneGroup, findGroupById, findGroupOfPrompt, findParentOfGroup, findPromptById, isGroupWithin } from './groupUtils';
+import { generateId } from './ids';
+import { PromptData, PromptGroup, PromptItem } from './types';
 
 const STORAGE_KEY = 'prompt-pocket-data';
 const INITIALIZED_KEY = 'prompt-pocket-initialized';
@@ -82,6 +84,10 @@ const DEFAULT_DATA: PromptData = {
 
 export class StorageService {
 	private context: vscode.ExtensionContext;
+	private readonly changeEmitter = new vscode.EventEmitter<void>();
+
+	/** Fires after every successful save, whichever surface (tree, panel, import) made the change. */
+	readonly onDidChange = this.changeEmitter.event;
 
 	constructor(context: vscode.ExtensionContext) {
 		this.context = context;
@@ -111,6 +117,7 @@ export class StorageService {
 	async save(data: PromptData): Promise<void> {
 		try {
 			await this.context.globalState.update(STORAGE_KEY, data);
+			this.changeEmitter.fire();
 		} catch (error) {
 			vscode.window.showErrorMessage(`Failed to save prompts: ${error instanceof Error ? error.message : String(error)}`);
 			throw error;
@@ -141,7 +148,7 @@ export class StorageService {
 	async updateGroup(groupId: string, updates: Partial<PromptGroup>): Promise<void> {
 		try {
 			const data = await this.load();
-			const group = this.findGroup(data.groups, groupId);
+			const group = findGroupById(data.groups, groupId);
 			if (group) {
 				Object.assign(group, updates);
 				await this.save(data);
@@ -171,7 +178,7 @@ export class StorageService {
 	async addPromptToGroup(groupId: string, prompt: PromptGroup['prompts'][0]): Promise<void> {
 		try {
 			const data = await this.load();
-			const group = this.findGroup(data.groups, groupId);
+			const group = findGroupById(data.groups, groupId);
 			if (group) {
 				group.prompts.push(prompt);
 				await this.save(data);
@@ -187,7 +194,7 @@ export class StorageService {
 	async updatePrompt(groupId: string, promptId: string, updates: Partial<PromptGroup['prompts'][0]>): Promise<void> {
 		try {
 			const data = await this.load();
-			const group = this.findGroup(data.groups, groupId);
+			const group = findGroupById(data.groups, groupId);
 			if (group) {
 				const prompt = group.prompts.find(p => p.id === promptId);
 				if (prompt) {
@@ -208,7 +215,7 @@ export class StorageService {
 	async deletePrompt(groupId: string, promptId: string): Promise<void> {
 		try {
 			const data = await this.load();
-			const group = this.findGroup(data.groups, groupId);
+			const group = findGroupById(data.groups, groupId);
 			if (group) {
 				const originalLength = group.prompts.length;
 				group.prompts = group.prompts.filter(p => p.id !== promptId);
@@ -226,53 +233,70 @@ export class StorageService {
 	}
 
 	/**
-	 * Flips the `pinned` boolean on a prompt anywhere in the group tree.
-	 * Returns the new pinned value so callers can confirm/log the result.
-	 * Group-agnostic on purpose: pinned state has no relationship to group
-	 * membership, so callers shouldn't have to know which group the prompt
-	 * lives in to toggle it.
+	 * Sets (rather than toggles) a prompt's pinned flag anywhere in the group
+	 * tree, so a stale UI row or a double click can't invert the intent.
+	 * `pinned` is dropped entirely when false to keep stored data minimal.
 	 */
-	async togglePinned(promptId: string): Promise<boolean> {
+	async setPinned(promptId: string, pinned: boolean): Promise<void> {
 		try {
 			const data = await this.load();
-			const prompt = this.findPromptInTree(data.groups, promptId);
+			const prompt = findPromptById(data.groups, promptId);
 			if (!prompt) {
 				throw new Error('Prompt not found');
 			}
-			const next = !prompt.pinned;
-			if (next) {
+			if (pinned) {
 				prompt.pinned = true;
 			} else {
-				// Drop the field entirely when unpinning to keep stored data
-				// minimal — `pinned` is optional and treated as false when absent.
 				delete prompt.pinned;
 			}
 			await this.save(data);
-			return next;
 		} catch (error) {
-			vscode.window.showErrorMessage(`Failed to toggle pinned: ${error instanceof Error ? error.message : String(error)}`);
+			vscode.window.showErrorMessage(`Failed to update pinned state: ${error instanceof Error ? error.message : String(error)}`);
 			throw error;
 		}
 	}
 
-	private findPromptInTree(groups: PromptGroup[], promptId: string): PromptGroup['prompts'][0] | null {
-		for (const group of groups) {
-			const found = group.prompts.find(p => p.id === promptId);
-			if (found) {
-				return found;
+	/** Adds "<title> (Copy)" next to the original, in the same group. */
+	async duplicatePrompt(promptId: string): Promise<PromptItem> {
+		try {
+			const data = await this.load();
+			const group = findGroupOfPrompt(data.groups, promptId);
+			const original = group?.prompts.find(p => p.id === promptId);
+			if (!group || !original) {
+				throw new Error('Prompt not found');
 			}
-			const nested = this.findPromptInTree(group.children, promptId);
-			if (nested) {
-				return nested;
-			}
+			const copy: PromptItem = { id: generateId(), title: `${original.title} (Copy)`, content: original.content };
+			group.prompts.push(copy);
+			await this.save(data);
+			return copy;
+		} catch (error) {
+			vscode.window.showErrorMessage(`Failed to duplicate prompt: ${error instanceof Error ? error.message : String(error)}`);
+			throw error;
 		}
-		return null;
+	}
+
+	/** Deep-copies a group as a sibling of the original (a subgroup stays under its parent). */
+	async duplicateGroup(groupId: string): Promise<PromptGroup> {
+		try {
+			const data = await this.load();
+			const original = findGroupById(data.groups, groupId);
+			if (!original) {
+				throw new Error('Group not found');
+			}
+			const copy = cloneGroup(original);
+			(findParentOfGroup(data.groups, groupId)?.children ?? data.groups).push(copy);
+			await this.save(data);
+			return copy;
+		} catch (error) {
+			vscode.window.showErrorMessage(`Failed to duplicate group: ${error instanceof Error ? error.message : String(error)}`);
+			throw error;
+		}
 	}
 
 	async addSubgroup(parentGroupId: string, subgroup: PromptGroup): Promise<void> {
 		try {
 			const data = await this.load();
-			const parentGroup = this.findGroup(data.groups, parentGroupId);
+			const parentGroup = findGroupById(data.groups, parentGroupId);
 			if (parentGroup) {
 				parentGroup.children.push(subgroup);
 				await this.save(data);
@@ -288,7 +312,7 @@ export class StorageService {
 	async reorderPrompt(groupId: string, promptId: string, newIndex: number): Promise<void> {
 		try {
 			const data = await this.load();
-			const group = this.findGroup(data.groups, groupId);
+			const group = findGroupById(data.groups, groupId);
 			if (group) {
 				const currentIndex = group.prompts.findIndex(p => p.id === promptId);
 				if (currentIndex === -1) {
@@ -309,8 +333,8 @@ export class StorageService {
 	async movePromptToGroup(promptId: string, fromGroupId: string, toGroupId: string, newIndex?: number): Promise<void> {
 		try {
 			const data = await this.load();
-			const fromGroup = this.findGroup(data.groups, fromGroupId);
-			const toGroup = this.findGroup(data.groups, toGroupId);
+			const fromGroup = findGroupById(data.groups, fromGroupId);
+			const toGroup = findGroupById(data.groups, toGroupId);
 
 			if (!fromGroup) {
 				throw new Error('Source group not found');
@@ -357,9 +381,12 @@ export class StorageService {
 	async moveGroup(groupId: string, targetGroupId: string | null, newIndex?: number): Promise<void> {
 		try {
 			const data = await this.load();
-			
-			// Find and remove the group from its current location
-			
+
+			// A group can't be moved into itself or its own subtree.
+			if (targetGroupId !== null && isGroupWithin(data.groups, targetGroupId, groupId)) {
+				throw new Error('Cannot move a group into itself or one of its subgroups');
+			}
+
 			// Helper to find and remove group
 			const findAndRemove = (groups: PromptGroup[]): PromptGroup | undefined => {
 				const index = groups.findIndex(g => g.id === groupId);
@@ -388,7 +415,7 @@ export class StorageService {
 				targetChildren = data.groups;
 			} else {
 				// Moving to a parent group
-				const targetGroup = this.findGroup(data.groups, targetGroupId);
+				const targetGroup = findGroupById(data.groups, targetGroupId);
 				if (!targetGroup) {
 					throw new Error('Target group not found');
 				}
@@ -406,19 +433,6 @@ export class StorageService {
 			vscode.window.showErrorMessage(`Failed to move group: ${error instanceof Error ? error.message : String(error)}`);
 			throw error;
 		}
-	}
-
-	private findGroup(groups: PromptGroup[], id: string): PromptGroup | undefined {
-		for (const group of groups) {
-			if (group.id === id) {
-				return group;
-			}
-			const found = this.findGroup(group.children, id);
-			if (found) {
-				return found;
-			}
-		}
-		return undefined;
 	}
 
 	private removeGroup(groups: PromptGroup[], id: string): boolean {

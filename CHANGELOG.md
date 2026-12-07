@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-07
+
+### Fixed
+- **Delete buttons in the editor panel now work.** Panel deletes (prompt row trash, group trash, right-click Delete, and both modals' Delete buttons) called the browser `confirm()`, which VS Code/Cursor webviews block, so it returned `false` and every delete was silently swallowed. Confirmation now runs through the same native modal the sidebar tree uses and still honors `promptPocket.confirmDelete`.
+- **"New Group" is visible in the sidebar toolbar.** The command used a nonexistent `$(add-folder)` icon; it now uses `$(new-folder)`, and "New Subgroup" gets an icon instead of rendering as raw text.
+- **Copy Prompt is in the sidebar right-click menu** as documented.
+- **Item-level commands no longer error from the Command Palette.** They are hidden there (they need a tree row) and guard against a missing argument.
+- **The sidebar tree stays in sync with the panel.** Any change made in the panel (create, edit, delete, pin, move, import) now refreshes the tree immediately.
+- **Duplicated groups no longer copy pinned state** onto their prompts.
+- **Create Subgroup in the panel asks for a name and color** instead of creating a group literally named "New Subgroup".
+
+### Added
+- **Sidebar tree:** inline Delete for groups and prompts, Pin/Unpin (pinned prompts float to the top and show a pin icon), Edit Group (name and color), New Prompt in the view toolbar, group colors and prompt counts, and drag-and-drop to move/reorder prompts and groups.
+- **Panel:** Run and Pin/Unpin in the prompt right-click menu, and a Duplicate button on prompt rows.
+
 ## [0.2.4] - 2026-08-08
 
 ### Fixed

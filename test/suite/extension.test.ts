@@ -1,6 +1,8 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { copyPromptContentWithFeedback, normalizeClipboardContent, runPromptContent } from '../../src/runActions';
+import { generateId } from '../../src/ids';
+import { cloneGroup, findGroupOfPrompt, isGroupWithin } from '../../src/groupUtils';
 import { PromptTreeItem } from '../../src/treeDataProvider';
 import { PromptGroup, PromptItem, isPromptGroup, isPromptItem, validatePromptData } from '../../src/types';
 
@@ -148,6 +150,9 @@ suite('Prompt Pocket Extension Test Suite', () => {
 				'prompt-pocket.renameGroup',
 				'prompt-pocket.renamePrompt',
 				'prompt-pocket.editPrompt',
+				'prompt-pocket.editGroup',
+				'prompt-pocket.pinPrompt',
+				'prompt-pocket.unpinPrompt',
 				'prompt-pocket.deleteGroup',
 				'prompt-pocket.deletePrompt',
 				'prompt-pocket.copyPromptFromPalette',
@@ -168,10 +173,43 @@ suite('Prompt Pocket Extension Test Suite', () => {
 		});
 	});
 
+	suite('Group Utils', () => {
+		const tree = (): PromptGroup[] => [{
+			id: 'root',
+			name: 'Root',
+			children: [{
+				id: 'child',
+				name: 'Child',
+				children: [],
+				prompts: [{ id: 'p-child', title: 'C', content: 'c', pinned: true }]
+			}],
+			prompts: []
+		}];
+
+		test('isGroupWithin detects self and descendants but not ancestors', () => {
+			const groups = tree();
+			assert.strictEqual(isGroupWithin(groups, 'root', 'root'), true);
+			assert.strictEqual(isGroupWithin(groups, 'child', 'root'), true);
+			assert.strictEqual(isGroupWithin(groups, 'root', 'child'), false);
+		});
+
+		test('cloneGroup gives every node a fresh id and drops pinned', () => {
+			const [root] = tree();
+			const copy = cloneGroup(root);
+			assert.notStrictEqual(copy.id, root.id);
+			assert.notStrictEqual(copy.children[0].id, 'child');
+			assert.notStrictEqual(copy.children[0].prompts[0].id, 'p-child');
+			assert.strictEqual(copy.children[0].prompts[0].pinned, undefined);
+			assert.strictEqual(root.children[0].prompts[0].pinned, true, 'original is untouched');
+		});
+
+		test('findGroupOfPrompt locates the owning nested group', () => {
+			assert.strictEqual(findGroupOfPrompt(tree(), 'p-child')?.id, 'child');
+		});
+	});
+
 	suite('ID Generation', () => {
 		test('Generated IDs are unique', () => {
-			const generateId = () => `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-			
 			const ids = new Set<string>();
 			for (let i = 0; i < 100; i++) {
 				const id = generateId();
@@ -206,6 +244,27 @@ suite('Prompt Pocket Extension Test Suite', () => {
 				[prompt],
 				'The clicked prompt should be passed as the command argument'
 			);
+		});
+
+		test('Pinned prompts get the pinned context value so the Unpin menu shows', () => {
+			const pinned: PromptItem = { id: 'p1', title: 'Pinned', content: 'x', pinned: true };
+			const plain: PromptItem = { id: 'p2', title: 'Plain', content: 'x' };
+
+			assert.strictEqual(new PromptTreeItem(pinned, vscode.TreeItemCollapsibleState.None).contextValue, 'prompt-item-pinned');
+			assert.strictEqual(new PromptTreeItem(plain, vscode.TreeItemCollapsibleState.None).contextValue, 'prompt-item');
+		});
+
+		test('Group tree items use stable ids and a prompt-count description', () => {
+			const group: PromptGroup = {
+				id: 'g1',
+				name: 'G',
+				children: [],
+				prompts: [{ id: 'p1', title: 'T', content: 'c' }]
+			};
+
+			const item = new PromptTreeItem(group, vscode.TreeItemCollapsibleState.Collapsed);
+			assert.strictEqual(item.id, 'g1');
+			assert.strictEqual(item.description, '1');
 		});
 
 		test('Group tree items have no default click command (rows expand/collapse)', () => {

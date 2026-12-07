@@ -2,7 +2,7 @@
   "name": "prompt-pocket",
   "displayName": "Prompt Pocket",
   "description": "A lightweight VS Code extension for organizing and quickly copying reusable prompts",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "cazter",
   "author": {
     "name": "Brent Allen"
@@ -72,11 +72,12 @@
       {
         "command": "prompt-pocket.createGroup",
         "title": "New Group",
-        "icon": "$(add-folder)"
+        "icon": "$(new-folder)"
       },
       {
         "command": "prompt-pocket.createSubgroup",
-        "title": "New Subgroup"
+        "title": "New Subgroup",
+        "icon": "$(new-folder)"
       },
       {
         "command": "prompt-pocket.createPrompt",
@@ -93,7 +94,23 @@
       },
       {
         "command": "prompt-pocket.editPrompt",
-        "title": "Edit Content"
+        "title": "Edit Content",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "prompt-pocket.editGroup",
+        "title": "Edit Group (Name & Color)",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "prompt-pocket.pinPrompt",
+        "title": "Pin Prompt",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "prompt-pocket.unpinPrompt",
+        "title": "Unpin Prompt",
+        "icon": "$(pinned)"
       },
       {
         "command": "prompt-pocket.deleteGroup",
@@ -209,7 +226,55 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "prompt-pocket.copyPrompt",
+          "when": "false"
+        },
+        {
           "command": "prompt-pocket.runPrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.createSubgroup",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.renameGroup",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.renamePrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.editPrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.editGroup",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.deleteGroup",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.deletePrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.duplicatePrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.duplicateGroup",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.pinPrompt",
+          "when": "false"
+        },
+        {
+          "command": "prompt-pocket.unpinPrompt",
           "when": "false"
         }
       ],
@@ -217,17 +282,22 @@
         {
           "command": "prompt-pocket.openPanel",
           "when": "view == prompt-pocket-view",
-          "group": "navigation"
+          "group": "navigation@1"
         },
         {
           "command": "prompt-pocket.createGroup",
           "when": "view == prompt-pocket-view",
-          "group": "navigation"
+          "group": "navigation@2"
+        },
+        {
+          "command": "prompt-pocket.createPrompt",
+          "when": "view == prompt-pocket-view",
+          "group": "navigation@3"
         },
         {
           "command": "prompt-pocket.refresh",
           "when": "view == prompt-pocket-view",
-          "group": "navigation"
+          "group": "navigation@4"
         },
         {
           "command": "prompt-pocket.export",
@@ -244,24 +314,34 @@
       ],
       "view/item/context": [
         {
-          "command": "prompt-pocket.createSubgroup",
-          "when": "view == prompt-pocket-view && viewItem == prompt-group",
-          "group": "inline"
-        },
-        {
           "command": "prompt-pocket.createPrompt",
           "when": "view == prompt-pocket-view && viewItem == prompt-group",
-          "group": "inline"
+          "group": "inline@1"
+        },
+        {
+          "command": "prompt-pocket.createSubgroup",
+          "when": "view == prompt-pocket-view && viewItem == prompt-group",
+          "group": "inline@2"
+        },
+        {
+          "command": "prompt-pocket.deleteGroup",
+          "when": "view == prompt-pocket-view && viewItem == prompt-group",
+          "group": "inline@3"
+        },
+        {
+          "command": "prompt-pocket.editGroup",
+          "when": "view == prompt-pocket-view && viewItem == prompt-group",
+          "group": "1_modify@1"
         },
         {
           "command": "prompt-pocket.renameGroup",
           "when": "view == prompt-pocket-view && viewItem == prompt-group",
-          "group": "1_modify"
+          "group": "1_modify@2"
         },
         {
           "command": "prompt-pocket.duplicateGroup",
           "when": "view == prompt-pocket-view && viewItem == prompt-group",
-          "group": "1_modify"
+          "group": "1_modify@3"
         },
         {
           "command": "prompt-pocket.deleteGroup",
@@ -270,37 +350,67 @@
         },
         {
           "command": "prompt-pocket.copyPrompt",
-          "when": "view == prompt-pocket-view && viewItem == prompt-item",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
           "group": "inline@1"
         },
         {
           "command": "prompt-pocket.runPrompt",
-          "when": "view == prompt-pocket-view && viewItem == prompt-item",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
           "group": "inline@2"
         },
         {
-          "command": "prompt-pocket.runPrompt",
+          "command": "prompt-pocket.pinPrompt",
           "when": "view == prompt-pocket-view && viewItem == prompt-item",
-          "group": "0_run"
+          "group": "inline@3"
         },
         {
-          "command": "prompt-pocket.renamePrompt",
-          "when": "view == prompt-pocket-view && viewItem == prompt-item",
-          "group": "1_modify"
-        },
-        {
-          "command": "prompt-pocket.editPrompt",
-          "when": "view == prompt-pocket-view && viewItem == prompt-item",
-          "group": "1_modify"
-        },
-        {
-          "command": "prompt-pocket.duplicatePrompt",
-          "when": "view == prompt-pocket-view && viewItem == prompt-item",
-          "group": "1_modify"
+          "command": "prompt-pocket.unpinPrompt",
+          "when": "view == prompt-pocket-view && viewItem == prompt-item-pinned",
+          "group": "inline@3"
         },
         {
           "command": "prompt-pocket.deletePrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "inline@4"
+        },
+        {
+          "command": "prompt-pocket.runPrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "0_run@1"
+        },
+        {
+          "command": "prompt-pocket.copyPrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "0_run@2"
+        },
+        {
+          "command": "prompt-pocket.pinPrompt",
           "when": "view == prompt-pocket-view && viewItem == prompt-item",
+          "group": "1_modify@1"
+        },
+        {
+          "command": "prompt-pocket.unpinPrompt",
+          "when": "view == prompt-pocket-view && viewItem == prompt-item-pinned",
+          "group": "1_modify@1"
+        },
+        {
+          "command": "prompt-pocket.editPrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "1_modify@2"
+        },
+        {
+          "command": "prompt-pocket.renamePrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "1_modify@3"
+        },
+        {
+          "command": "prompt-pocket.duplicatePrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
+          "group": "1_modify@4"
+        },
+        {
+          "command": "prompt-pocket.deletePrompt",
+          "when": "view == prompt-pocket-view && viewItem =~ /^prompt-item/",
           "group": "2_actions"
         }
       ]

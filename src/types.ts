@@ -5,8 +5,10 @@ export interface PromptItem {
 	pinned?: boolean;
 }
 
-/** Available group colors */
-export type GroupColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'pink' | null;
+/** Available group colors; the single source for the type, pickers, and theme maps. */
+export const GROUP_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink'] as const;
+export type GroupColorName = typeof GROUP_COLORS[number];
+export type GroupColor = GroupColorName | null;
 
 export interface PromptGroup {
 	id: string;

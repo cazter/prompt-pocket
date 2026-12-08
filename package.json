@@ -1,7 +1,7 @@
 {
   "name": "prompt-pocket",
   "displayName": "Prompt Pocket",
-  "description": "A lightweight VS Code extension for organizing and quickly copying reusable prompts",
+  "description": "A lightweight extension for organizing and quickly copying reusable prompts",
   "version": "0.2.5",
   "publisher": "cazter",
   "author": {
